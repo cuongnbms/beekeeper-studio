@@ -77,6 +77,11 @@ class SSHConnection {
     this.log.debug(...stuff)
   }
 
+  public isAlive(): boolean {
+    return this.connections.length > 0 &&
+      this.connections.some(conn => (conn as any)._sock?.writable !== false);
+  }
+
   public async shutdown() {
     this.debug("Shutdown connections")
     for (const connection of this.connections) {

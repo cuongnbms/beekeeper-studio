@@ -75,6 +75,7 @@ export abstract class BasicDatabaseClient<RawResultType extends BaseQueryResult,
   connErrHandler: (msg: string) => void = null;
   reservedConnections: Map<number, Conn> = new Map<number, Conn>();
   transcoders: Transcoder<any, any>[] = [];
+  private _isReconnecting = false;
 
   constructor(knex: Knex | null, contextProvider: AppContextProvider, server: IDbConnectionServer, database: IDbConnectionDatabase) {
     this.knex = knex;
@@ -129,13 +130,21 @@ export abstract class BasicDatabaseClient<RawResultType extends BaseQueryResult,
         await this.disconnect();
       }
 
-      // reuse existing tunnel
-      if (this.server.config.ssh && !this.server.sshTunnel) {
-        logger().debug('creating ssh tunnel');
-        this.server.sshTunnel = await connectTunnel(this.server.config);
+      // reuse existing tunnel, or replace it if dead
+      if (this.server.config.ssh) {
+        const existingTunnel = this.server.sshTunnel;
+        if (existingTunnel && !existingTunnel.connection.isAlive?.()) {
+          logger().debug('SSH tunnel is dead, cleaning up');
+          try { await existingTunnel.connection.shutdown(); } catch (_) { /* already dead */ }
+          this.server.sshTunnel = null;
+        }
+        if (!this.server.sshTunnel) {
+          logger().debug('creating ssh tunnel');
+          this.server.sshTunnel = await connectTunnel(this.server.config);
 
-        this.server.config.localHost = this.server.sshTunnel.localHost
-        this.server.config.localPort = this.server.sshTunnel.localPort
+          this.server.config.localHost = this.server.sshTunnel.localHost
+          this.server.config.localPort = this.server.sshTunnel.localPort
+        }
       }
 
     } catch (err) {
@@ -460,6 +469,46 @@ export abstract class BasicDatabaseClient<RawResultType extends BaseQueryResult,
     }
   }
 
+  protected isConnectionError(error: Error): boolean {
+    const patterns = [
+      /connection.*lost/i, /connection.*reset/i, /connection.*closed/i,
+      /connection.*terminated/i, /connection.*refused/i,
+      /socket.*hang.*up/i, /ECONNRESET/, /ECONNREFUSED/, /EPIPE/, /ETIMEDOUT/,
+      /PROTOCOL_CONNECTION_LOST/, /ER_SERVER_SHUTDOWN/, /ER_NET_READ_ERROR/,
+      /terminating connection due to administrator command/i,
+      /Connection terminated unexpectedly/i,
+      /This socket has been ended/i,
+      /server closed the connection/i,
+    ];
+    return patterns.some(p => p.test(error?.message || ''));
+  }
+
+  protected hasActiveTransactions(): boolean {
+    return this.reservedConnections.size > 0;
+  }
+
+  protected async attemptReconnect(): Promise<boolean> {
+    if (this._isReconnecting) return false;
+    this._isReconnecting = true;
+    const maxAttempts = 3;
+    const baseDelay = 1000;
+    try {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        await new Promise(r => setTimeout(r, baseDelay * Math.pow(2, attempt - 1)));
+        try {
+          await this.connect();
+          log.info(`Reconnection succeeded on attempt ${attempt}`);
+          return true;
+        } catch (e) {
+          log.warn(`Reconnect attempt ${attempt}/${maxAttempts} failed: ${e.message}`);
+        }
+      }
+      return false;
+    } finally {
+      this._isReconnecting = false;
+    }
+  }
+
   async getColumnsAndTotalRows(query: string): Promise<ColumnsAndTotalRows> {
     const [result] = await this.executeQuery(query)
     const {fields, rowCount: totalRows} = result
@@ -562,18 +611,24 @@ export abstract class BasicDatabaseClient<RawResultType extends BaseQueryResult,
         const result = await this.rawExecuteQuery(q, options) as RawResultType
         return _.isArray(result) ? result[0] : result
     } catch (ex) {
-        // if (!await this.checkIsConnected()) {
-        //   try {
-        //     await this.connect();
-        //   } catch (_e) {
-        //     // may need better error message
-        //     this.connErrHandler('It seems we have lost the connection to the database.');
-        //     return;
-        //   }
-        //   const result = await this.rawExecuteQuery(q, options) as RawResultType;
-        //   return _.isArray(result) ? result[0] : result
-        // }
-
+        if (this.isConnectionError(ex) && !this.hasActiveTransactions()) {
+          log.info('Connection loss detected in driverExecuteSingle, attempting reconnect...');
+          const reconnected = await this.attemptReconnect();
+          if (reconnected) {
+            try {
+              const result = await this.rawExecuteQuery(q, options) as RawResultType;
+              logOptions.status = 'completed';
+              return _.isArray(result) ? result[0] : result;
+            } catch (retryEx) {
+              logOptions.status = 'failed';
+              logOptions.error = retryEx.message;
+              throw retryEx;
+            }
+          }
+          if (this.connErrHandler) {
+            this.connErrHandler('Lost connection to the database. Automatic reconnection failed.');
+          }
+        }
         logOptions.status = 'failed'
         logOptions.error = ex.message
         throw ex;
@@ -596,17 +651,24 @@ export abstract class BasicDatabaseClient<RawResultType extends BaseQueryResult,
       const result = await this.rawExecuteQuery(q, options) as RawResultType[]
       return result
     } catch (ex) {
-      // if (!await this.checkIsConnected()) {
-      //   try {
-      //     await this.connect();
-      //   } catch (_e) {
-      //     // may need better error message
-      //     this.connErrHandler('It seems we have lost the connection to the database.');
-      //     return;
-      //   }
-      //   const result = await this.rawExecuteQuery(q, options) as RawResultType;
-      //   return _.isArray(result) ? result[0] : result
-      // }
+      if (this.isConnectionError(ex) && !this.hasActiveTransactions()) {
+        log.info('Connection loss detected in driverExecuteMultiple, attempting reconnect...');
+        const reconnected = await this.attemptReconnect();
+        if (reconnected) {
+          try {
+            const result = await this.rawExecuteQuery(q, options) as RawResultType[];
+            logOptions.status = 'completed';
+            return result;
+          } catch (retryEx) {
+            logOptions.status = 'failed';
+            logOptions.error = retryEx.message;
+            throw retryEx;
+          }
+        }
+        if (this.connErrHandler) {
+          this.connErrHandler('Lost connection to the database. Automatic reconnection failed.');
+        }
+      }
       logOptions.status = 'failed'
       logOptions.error = ex.message
       throw ex;
